@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Rack Scanner · 10×10 Data Matrix</title>
+<script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"></script>
+<style>
+  :root{
+    --ink:#0c1512; --panel:#111e19; --paper:#eef2ec; --line:#26382f;
+    --live:#26d0a0; --stale:#c9b96b; --empty:#38473f; --miss:#7a5252;
+    --frost:#a9c7d6;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%}
+  body{background:var(--ink);color:var(--paper);
+    font-family:ui-monospace,"SF Mono",Menlo,monospace;
+    display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+  header{padding:12px 16px;border-bottom:1px solid var(--line);
+    display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-shrink:0}
+  h1{font-size:14px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
+  h1 .a{color:var(--live)}
+  .stat{font-size:11px;letter-spacing:.08em;color:var(--stale)}
+  .stat b{color:var(--paper);font-size:15px}
+
+  .stage{position:relative;flex:1;min-height:0;background:#000;overflow:hidden}
+  video{width:100%;height:100%;object-fit:cover;display:block}
+  #overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  .hud{position:absolute;left:0;right:0;bottom:0;padding:8px 12px;
+    font-size:10px;letter-spacing:.06em;color:var(--frost);
+    background:linear-gradient(transparent,rgba(0,0,0,.75));text-align:center;line-height:1.5}
+  .msg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;text-align:center;padding:28px;font-size:13px;
+    letter-spacing:.06em;line-height:1.8;color:var(--stale)}
+  .msg button{margin-top:20px;background:var(--live);color:var(--ink);border:none;
+    font:inherit;font-weight:700;letter-spacing:.12em;text-transform:uppercase;
+    padding:13px 26px;cursor:pointer}
+  .msg button:active{transform:translateY(1px)}
+
+  .grid{flex-shrink:0;padding:10px 12px;border-top:1px solid var(--line);
+    background:var(--panel);display:grid;
+    grid-template-columns:repeat(10,1fr);gap:3px}
+  .cell{aspect-ratio:1;border:1px solid var(--line);border-radius:2px;
+    display:flex;align-items:center;justify-content:center;
+    font-size:8px;color:var(--empty);position:relative}
+  .cell.hit{background:var(--live);color:var(--ink);border-color:var(--live);font-weight:700}
+  .cell .p{position:absolute;top:1px;left:2px;font-size:6px;opacity:.6}
+
+  .bar{flex-shrink:0;display:flex;gap:1px;background:var(--line);border-top:1px solid var(--line)}
+  .bar button{flex:1;background:var(--panel);color:var(--paper);border:none;font:inherit;
+    font-size:10px;letter-spacing:.08em;text-transform:uppercase;padding:13px 4px;cursor:pointer}
+  .bar button:active{background:#16241e}
+  .bar button:disabled{color:#4a584f}
+</style>
+</head>
+<body>
+<header>
+  <h1>Rack<span class="a">·</span>Scan</h1>
+  <div class="stat"><b id="cnt">0</b>/100 read &nbsp;·&nbsp; <span id="live">0</span> in frame</div>
+</header>
+
+<div class="stage">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div class="hud" id="hud" style="display:none"></div>
+  <div class="msg" id="msg">
+    10×10 Data Matrix rack reader.<br>
+    <span style="color:var(--frost)">Wipe frost first · fill frame · hold steady · even light</span>
+    <button id="start">Start camera</button>
+  </div>
+</div>
+
+<div class="grid" id="grid"></div>
+
+<div class="bar">
+  <button id="switch" disabled>Flip cam</button>
+  <button id="torch" disabled>Torch</button>
+  <button id="excel" disabled>Copy for Excel</button>
+  <button id="csv" disabled>CSV</button>
+  <button id="clear" disabled>Clear</button>
+</div>
+
+<script>
+const { MultiFormatReader, DecodeHintType, BarcodeFormat,
+        RGBLuminanceSource, BinaryBitmap, HybridBinarizer } = ZXing;
+const video=document.getElementById('video'), overlay=document.getElementById('overlay');
+const octx=overlay.getContext('2d'), msg=document.getElementById('msg'), hud=document.getElementById('hud');
+const grid=document.getElementById('grid'), cntEl=document.getElementById('cnt'), liveEl=document.getElementById('live');
+
+// ---- 10x10 rack model: rows A-J, cols 1-10 ----
+const ROWS='ABCDEFGHIJ'.split(''), COLS=10;
+const cells={};                       // "A1" -> DOM node
+const byPos=new Map();                // pos -> code
+const byCode=new Map();               // code -> pos (first well it was seen in)
+for(const r of ROWS) for(let c=1;c<=COLS;c++){
+  const pos=r+c;
+  const d=document.createElement('div'); d.className='cell'; d.dataset.pos=pos;
+  d.innerHTML='<span class="p">'+pos+'</span>';
+  grid.appendChild(d); cells[pos]=d;
+}
+
+// Data-Matrix first; QR as fallback since some kits mix them
+const hints=new Map();
+hints.set(DecodeHintType.TRY_HARDER,true);
+hints.set(DecodeHintType.POSSIBLE_FORMATS,[BarcodeFormat.DATA_MATRIX,BarcodeFormat.QR_CODE]);
+const reader=new MultiFormatReader();
+reader.setHints(hints);
+
+let devices=[],devIdx=0,stream=null,track=null,running=false,raf=0,torchOn=false;
+
+async function start(){
+  msg.style.display='none'; hud.style.display='block';
+  try{
+    devices=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+    await open();
+    document.getElementById('switch').disabled=devices.length<2;
+    running=true; loop();
+  }catch(e){
+    msg.style.display='flex'; hud.style.display='none';
+    msg.innerHTML='Camera unavailable.<br>'+((e&&e.message)||'Check permissions.');
+  }
+}
+async function open(){
+  if(stream) stream.getTracks().forEach(t=>t.stop());
+  const v=devices.length?{deviceId:{exact:devices[devIdx].deviceId}}
+                        :{facingMode:{ideal:'environment'}};
+  // ask for high res — critical for tiny dense codes
+  v.width={ideal:3840}; v.height={ideal:2160};
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:v});
+  video.srcObject=stream; await video.play();
+  track=stream.getVideoTracks()[0];
+  const caps=track.getCapabilities?track.getCapabilities():{};
+  document.getElementById('torch').disabled=!(caps&&caps.torch);
+  overlay.width=video.videoWidth; overlay.height=video.videoHeight;
+}
+
+// working canvases
+const grab=document.createElement('canvas'), gctx=grab.getContext('2d',{willReadFrequently:true});
+const crop=document.createElement('canvas'), cctx=crop.getContext('2d',{willReadFrequently:true});
+
+function loop(){
+  if(!running) return;
+  if(video.readyState>=2 && video.videoWidth){
+    if(grab.width!==video.videoWidth){
+      grab.width=video.videoWidth; grab.height=video.videoHeight;
+      overlay.width=video.videoWidth; overlay.height=video.videoHeight;
+    }
+    gctx.drawImage(video,0,0,grab.width,grab.height);
+    scanFrame();
+  }
+  raf=requestAnimationFrame(loop);
+}
+
+// Fine tile sweep — Data Matrix needs isolation + resolution.
+// 5x5 tiles with 50% overlap, each upscaled + thresholded.
+function scanFrame(){
+  const W=grab.width,H=grab.height;
+  const N=5, tw=W/N, th=H/N, step=0.5;
+  const found=[];
+  for(let ry=0; ry<=N-1+1e-6; ry+=step){
+    for(let rx=0; rx<=N-1+1e-6; rx+=step){
+      const x=rx*tw, y=ry*th;
+      if(x+tw>W+1||y+th>H+1) continue;
+      const res=decodeTile(x,y,tw,th);
+      if(res) found.push(res);
+    }
+  }
+  render(found);
+}
+
+function decodeTile(x,y,w,h){
+  const scale=2;                         // upscale small codes
+  crop.width=Math.round(w*scale); crop.height=Math.round(h*scale);
+  cctx.imageSmoothingEnabled=false;
+  cctx.drawImage(grab,x,y,w,h,0,0,crop.width,crop.height);
+  // contrast stretch + threshold to fight frost glare
+  const img=cctx.getImageData(0,0,crop.width,crop.height), d=img.data;
+  let mn=255,mx=0;
+  for(let i=0;i<d.length;i+=4){const g=(d[i]*.299+d[i+1]*.587+d[i+2]*.114);if(g<mn)mn=g;if(g>mx)mx=g;}
+  const rng=Math.max(1,mx-mn);
+  for(let i=0;i<d.length;i+=4){
+    let g=((d[i]*.299+d[i+1]*.587+d[i+2]*.114)-mn)/rng*255;
+    d[i]=d[i+1]=d[i+2]=g;                // grayscale-stretched (ZXing binarizes itself)
+  }
+  cctx.putImageData(img,0,0);
+  // Low-level decode: build luminance -> binary bitmap -> decode.
+  // decode() throws NotFoundException on empty tiles; we swallow it.
+  try{
+    const W=crop.width,H=crop.height;
+    const rgba=cctx.getImageData(0,0,W,H).data;
+    const lum=new Uint8ClampedArray(W*H);
+    for(let i=0,j=0;i<rgba.length;i+=4,j++) lum[j]=rgba[i]; // already grayscale
+    const src=new RGBLuminanceSource(lum,W,H);
+    const bitmap=new BinaryBitmap(new HybridBinarizer(src));
+    const res=reader.decode(bitmap,hints);
+    if(res){
+      const pts=(res.getResultPoints()||[]).map(p=>({x:x+p.getX()/scale,y:y+p.getY()/scale}));
+      return {val:res.getText(),pts};
+    }
+  }catch(_){ /* NotFoundException etc. — no code in this tile */ }
+  finally{ try{reader.reset();}catch(_){} }
+  return null;
+}
+
+function render(found){
+  octx.clearRect(0,0,overlay.width,overlay.height);
+  const frame=new Map();
+  for(const f of found) if(!frame.has(f.val)) frame.set(f.val,f);
+
+  octx.lineWidth=Math.max(3,overlay.width/300);
+  octx.strokeStyle='#26d0a0'; octx.fillStyle='#26d0a0';
+  for(const f of frame.values()){
+    if(!byCode.has(f.val)) assign(f.val);       // map to next open well (row-major)
+    if(f.pts.length>=2){
+      const xs=f.pts.map(p=>p.x),ys=f.pts.map(p=>p.y);
+      const a=Math.min(...xs),b=Math.min(...ys),
+            w=Math.max(...xs)-a,h=Math.max(...ys)-b,pad=overlay.width/120;
+      octx.strokeRect(a-pad,b-pad,w+pad*2,h+pad*2);
+    }
+  }
+  liveEl.textContent=frame.size;
+  cntEl.textContent=byCode.size;
+  hud.textContent=byCode.size<100
+    ? byCode.size+' / 100 captured — sweep across the rack until full'
+    : 'All 100 wells read ✓  export below';
+  const has=byCode.size>0;
+  ['excel','csv','clear'].forEach(id=>document.getElementById(id).disabled=!has);
+}
+
+// Assigns each newly-seen code to the next empty well, row-major.
+// (Position mapping is sequential-capture; see note below UI.)
+function assign(code){
+  for(const r of ROWS) for(let c=1;c<=COLS;c++){
+    const pos=r+c;
+    if(!byPos.has(pos)){
+      byPos.set(pos,code); byCode.set(code,pos);
+      const cell=cells[pos]; cell.classList.add('hit');
+      cell.innerHTML='<span class="p">'+pos+'</span>✓';
+      return;
+    }
+  }
+}
+
+function tsv(){
+  let out='Position\tCode\n';
+  for(const r of ROWS) for(let c=1;c<=COLS;c++){
+    const pos=r+c; out+=pos+'\t'+(byPos.get(pos)||'')+'\n';
+  }
+  return out;
+}
+
+document.getElementById('start').onclick=start;
+document.getElementById('switch').onclick=async()=>{
+  if(!devices.length)return; devIdx=(devIdx+1)%devices.length; await open();
+};
+document.getElementById('torch').onclick=async()=>{
+  if(!track)return; torchOn=!torchOn;
+  try{await track.applyConstraints({advanced:[{torch:torchOn}]});}catch(_){}
+};
+document.getElementById('excel').onclick=()=>{
+  navigator.clipboard.writeText(tsv()).then(()=>{
+    const b=document.getElementById('excel'),t=b.textContent;
+    b.textContent='Copied ✓'; setTimeout(()=>b.textContent=t,1300);
+  });
+};
+document.getElementById('csv').onclick=()=>{
+  const blob=new Blob([tsv().replace(/\t/g,',')],{type:'text/csv'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='rack-'+new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')+'.csv';
+  a.click();
+};
+document.getElementById('clear').onclick=()=>{
+  byPos.clear(); byCode.clear();
+  for(const pos in cells){cells[pos].classList.remove('hit');cells[pos].innerHTML='<span class="p">'+pos+'</span>';}
+  cntEl.textContent='0'; liveEl.textContent='0';
+  octx.clearRect(0,0,overlay.width,overlay.height);
+  ['excel','csv','clear'].forEach(id=>document.getElementById(id).disabled=true);
+};
+</script>
+</body>
+</html>
